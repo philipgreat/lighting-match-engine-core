@@ -4,22 +4,7 @@ use crate::timer::HighResolutionTimer;
 use crate::types::*;
 
 impl DenseOrderBook {
-    fn prune_bucket_front(
-        bucket: &mut OrdersBucket,
-        order_map: &mut AHashMap<u64, (bool, usize)>,
-    ) {
-        while matches!(bucket.orders.front(), Some(order) if !order.is_active()) {
-            let removed = bucket.orders.pop_front().unwrap();
-            order_map.remove(&removed.order_id);
-        }
-    }
-
-    pub fn new(
-        tick: u64,
-        base_price: u64,
-        max_levels: usize,
-        trade_cap: usize,
-    ) -> Self {
+    pub fn new(tick: u64, base_price: u64, max_levels: usize, trade_cap: usize) -> Self {
         Self {
             bids: vec![OrdersBucket::default(); max_levels],
             asks: vec![OrdersBucket::default(); max_levels],
@@ -33,6 +18,7 @@ impl DenseOrderBook {
             total_ask_volume: 0,
             last_outcome: MatchOutcome::new(trade_cap),
             timer: HighResolutionTimer::start(),
+            product_id: None,
         }
     }
 
@@ -83,9 +69,13 @@ impl DenseOrderBook {
     }
 
     fn advance_best_ask(&mut self) {
+        if self.total_ask_volume == 0 {
+            self.best_ask = self.levels as isize;
+            return;
+        }
         while self.has_asks() {
             let idx = self.best_ask as usize;
-            Self::prune_bucket_front(&mut self.asks[idx], &mut self.order_map);
+
             if !self.asks[idx].orders.is_empty() {
                 break;
             }
@@ -94,9 +84,13 @@ impl DenseOrderBook {
     }
 
     fn retreat_best_bid(&mut self) {
+        if self.total_bid_volume == 0 {
+            self.best_bid = -1;
+            return;
+        }
         while self.has_bids() {
             let idx = self.best_bid as usize;
-            Self::prune_bucket_front(&mut self.bids[idx], &mut self.order_map);
+
             if !self.bids[idx].orders.is_empty() {
                 break;
             }
@@ -108,45 +102,78 @@ impl DenseOrderBook {
         let idx = self.price_to_index(order.price);
 
         if order.is_buy() {
-            self.total_bid_volume += order.remaining_quantity;
+            self.total_bid_volume += u64::from(order.remaining_quantity);
             self.best_bid = self.best_bid.max(idx as isize);
             self.order_map.insert(order.order_id, (true, idx));
             self.bids[idx].orders.push_back(order);
         } else {
-            self.total_ask_volume += order.remaining_quantity;
+            self.total_ask_volume += u64::from(order.remaining_quantity);
             self.best_ask = self.best_ask.min(idx as isize);
             self.order_map.insert(order.order_id, (false, idx));
             self.asks[idx].orders.push_back(order);
         }
     }
+}
 
-    pub fn seed_order(&mut self, order: OrderRequest) -> Result<(), OrderSubmitError> {
-        if let Err(source) = self.validate_price_range(order.price) {
-            return Err(OrderSubmitError { order, source });
+impl OrderBook for DenseOrderBook {
+    fn validate(&self, order: &OrderRequest) -> Result<(), OrderBookError> {
+        order.validate_identity(
+            self.product_id,
+            self.order_map.contains_key(&order.order_id),
+        )?;
+        if order.is_limit() {
+            self.validate_price_range(order.price)?;
+            self.validate_price_on_tick(order.price)?;
         }
-        if let Err(source) = self.validate_price_on_tick(order.price) {
-            return Err(OrderSubmitError { order, source });
-        }
-        self.add_resting_order(order.into_resting_order());
         Ok(())
     }
 
-    pub fn match_order(&mut self, incoming: OrderRequest) -> Result<(), OrderSubmitError> {
-        if let Err(source) = self.validate_price_range(incoming.price) {
+    fn grid(&self) -> (u64, u64) {
+        (self.base_price, self.tick)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order_map.is_empty()
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.order_map.reserve(additional);
+    }
+
+    fn restore(&mut self, order: RestingOrder) {
+        self.product_id = Some(order.product_id);
+        self.add_resting_order(order);
+    }
+
+    fn last_outcome(&self) -> &MatchOutcome {
+        &self.last_outcome
+    }
+
+    fn seed_order(&mut self, order: OrderRequest) -> Result<(), OrderSubmitError> {
+        if !order.is_limit() {
+            return Err(OrderSubmitError {
+                order,
+                source: OrderBookError::MarketCannotRest,
+            });
+        }
+        if let Err(source) = self.validate(&order) {
+            return Err(OrderSubmitError { order, source });
+        }
+        self.restore(order.into_resting_order());
+        Ok(())
+    }
+
+    fn match_order(&mut self, incoming: OrderRequest) -> Result<(), OrderSubmitError> {
+        self.last_outcome.reset(0);
+        if let Err(source) = self.validate(&incoming) {
             return Err(OrderSubmitError {
                 order: incoming,
                 source,
             });
         }
-        if let Err(source) = self.validate_price_on_tick(incoming.price) {
-            return Err(OrderSubmitError {
-                order: incoming,
-                source,
-            });
-        }
+        self.product_id = Some(incoming.product_id);
         let mut taker = incoming.into_resting_order();
-        self.last_outcome.trades.clear();
-#[cfg(feature = "match-timing")]
+        #[cfg(feature = "match-timing")]
         {
             self.last_outcome.start_time = self.timer.ns() as u64;
         }
@@ -161,20 +188,50 @@ impl DenseOrderBook {
             self.add_resting_order(taker);
         }
 
-#[cfg(feature = "match-timing")]
+        #[cfg(feature = "match-timing")]
         {
             self.last_outcome.end_time = self.timer.ns() as u64;
         }
         Ok(())
     }
 
+    fn cancel_order(&mut self, order_id: u64) -> bool {
+        let Some(&(buy, idx)) = self.order_map.get(&order_id) else {
+            return false;
+        };
+        let bucket = if buy {
+            &mut self.bids[idx]
+        } else {
+            &mut self.asks[idx]
+        };
+        let Some(qty) = bucket.remove_order(order_id) else {
+            return false;
+        };
+        self.order_map.remove(&order_id);
+        if buy {
+            self.total_bid_volume -= qty;
+            if bucket.orders.is_empty() && self.best_bid == idx as isize {
+                self.best_bid -= 1;
+                self.retreat_best_bid();
+            }
+        } else {
+            self.total_ask_volume -= qty;
+            if bucket.orders.is_empty() && self.best_ask == idx as isize {
+                self.best_ask += 1;
+                self.advance_best_ask();
+            }
+        }
+        true
+    }
+}
+
+impl DenseOrderBook {
     fn match_buy(&mut self, taker: &mut RestingOrder) {
         self.advance_best_ask();
 
         while taker.remaining_quantity > 0 && self.has_asks() {
             let idx = self.best_ask as usize;
             let bucket = &mut self.asks[idx];
-            Self::prune_bucket_front(bucket, &mut self.order_map);
 
             if bucket.orders.is_empty() {
                 self.best_ask += 1;
@@ -190,7 +247,7 @@ impl DenseOrderBook {
             let qty = taker.remaining_quantity.min(resting.remaining_quantity);
             taker.remaining_quantity -= qty;
             resting.remaining_quantity -= qty;
-            self.total_ask_volume -= qty;
+            self.total_ask_volume -= u64::from(qty);
 
             self.last_outcome.add_trade(Trade {
                 product_id: taker.product_id,
@@ -218,7 +275,6 @@ impl DenseOrderBook {
         while taker.remaining_quantity > 0 && self.has_bids() {
             let idx = self.best_bid as usize;
             let bucket = &mut self.bids[idx];
-            Self::prune_bucket_front(bucket, &mut self.order_map);
 
             if bucket.orders.is_empty() {
                 self.best_bid -= 1;
@@ -234,7 +290,7 @@ impl DenseOrderBook {
             let qty = taker.remaining_quantity.min(resting.remaining_quantity);
             taker.remaining_quantity -= qty;
             resting.remaining_quantity -= qty;
-            self.total_bid_volume -= qty;
+            self.total_bid_volume -= u64::from(qty);
 
             self.last_outcome.add_trade(Trade {
                 product_id: taker.product_id,
@@ -255,53 +311,6 @@ impl DenseOrderBook {
             }
         }
     }
-
-    pub fn cancel_order(&mut self, order_id: u64) -> bool {
-        let (is_buy, idx) = match self.order_map.remove(&order_id) {
-            Some(v) => v,
-            None => return false,
-        };
-
-        let bucket = if is_buy {
-            &mut self.bids[idx]
-        } else {
-            &mut self.asks[idx]
-        };
-
-        let is_front = bucket
-            .orders
-            .front()
-            .map(|order| order.order_id == order_id)
-            .unwrap_or(false);
-
-        if let Some(removed) = bucket.orders.iter_mut().find(|o| o.order_id == order_id) {
-            if is_buy {
-                self.total_bid_volume -= removed.remaining_quantity;
-                removed.remaining_quantity = 0;
-                removed.is_cancelled = true;
-                if is_front {
-                    Self::prune_bucket_front(bucket, &mut self.order_map);
-                }
-                if bucket.orders.is_empty() && self.best_bid == idx as isize {
-                    self.best_bid -= 1;
-                    self.retreat_best_bid();
-                }
-            } else {
-                self.total_ask_volume -= removed.remaining_quantity;
-                removed.remaining_quantity = 0;
-                removed.is_cancelled = true;
-                if is_front {
-                    Self::prune_bucket_front(bucket, &mut self.order_map);
-                }
-                if bucket.orders.is_empty() && self.best_ask == idx as isize {
-                    self.best_ask += 1;
-                    self.advance_best_ask();
-                }
-            }
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -320,11 +329,10 @@ mod tests {
             price,
             submit_time: 0,
             expire_time: 0,
-            _padding: [0u8; 24],
         }
     }
 
-        #[test]
+    #[test]
     fn sell_matches_existing_bid_when_asks_are_empty() {
         let mut book = DenseOrderBook::new(1, 1, 16, 8);
         book.seed_order(order(1, OrderSide::Buy, 10, 5)).unwrap();
@@ -362,7 +370,9 @@ mod tests {
     fn rejects_price_outside_dense_book_range() {
         let mut book = DenseOrderBook::new(10, 100, 4, 8);
 
-        let err = book.seed_order(order(1, OrderSide::Buy, 50, 1)).unwrap_err();
+        let err = book
+            .seed_order(order(1, OrderSide::Buy, 50, 1))
+            .unwrap_err();
         assert_eq!(
             err.source,
             OrderBookError::PriceOutOfRange {
@@ -377,7 +387,9 @@ mod tests {
     fn rejects_price_not_aligned_to_tick() {
         let mut book = DenseOrderBook::new(10, 100, 4, 8);
 
-        let err = book.seed_order(order(1, OrderSide::Buy, 105, 1)).unwrap_err();
+        let err = book
+            .seed_order(order(1, OrderSide::Buy, 105, 1))
+            .unwrap_err();
         assert_eq!(
             err.source,
             OrderBookError::PriceNotOnTick {

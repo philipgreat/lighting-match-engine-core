@@ -8,42 +8,12 @@ build = "build.rs"
 [features]
 match-timing = []
 
-# =====================
-# macOS Apple Silicon
-# =====================
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))']
-rustflags = [
-    "-C", "target-cpu=apple-m1",
-    "-C", "opt-level=3",
-    "-C", "lto=fat",
-    "-C", "codegen-units=1",
-    "-C", "panic=abort"
-]
-
-# =====================
-# Linux x86_64
-# =====================
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))']
-rustflags = [
-    "-C", "target-cpu=native",
-    "-C", "opt-level=3",
-    "-C", "lto=fat",
-    "-C", "codegen-units=1",
-    "-C", "panic=abort"
-]
-
-# =====================
-# Linux ARM64 (如 Graviton / Ampere)
-# =====================
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))']
-rustflags = [
-    "-C", "target-cpu=native",
-    "-C", "opt-level=3",
-    "-C", "lto=fat",
-    "-C", "codegen-units=1",
-    "-C", "panic=abort"
-]
-
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+incremental = false
 
 [dependencies]
 ahash = "0.8.12"

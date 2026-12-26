@@ -5,17 +5,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::{CallAuctionPool, MatchOutcome, OrderFlags, OrderRequest, OrderSide, PriceType};
 
-
 pub struct Stats {
-    pub p10: u32, pub p20: u32, pub p30: u32, pub p40: u32,
-    pub p50: u32, pub p60: u32, pub p70: u32, pub p80: u32,
-    pub p90: u32, pub p95: u32, pub p96: u32, pub p97: u32,
-    pub p98: u32, pub p99: u32, pub p999: u32, pub p100: u32,
+    pub p10: u64,
+    pub p20: u64,
+    pub p30: u64,
+    pub p40: u64,
+    pub p50: u64,
+    pub p60: u64,
+    pub p70: u64,
+    pub p80: u64,
+    pub p90: u64,
+    pub p95: u64,
+    pub p96: u64,
+    pub p97: u64,
+    pub p98: u64,
+    pub p99: u64,
+    pub p999: u64,
+    pub p100: u64,
 }
 
-
-
-pub fn save_perf_to_file(data: &[u32]) -> std::io::Result<()>  {
+pub fn save_perf_to_file(data: &[u64]) -> std::io::Result<()> {
     std::fs::create_dir_all("perf-data")?;
 
     // 当前时间（秒）
@@ -76,7 +85,7 @@ fn timestamped_perf_path(ext: &str) -> std::io::Result<String> {
 }
 
 /// 计算统计信息
-pub fn calculate_perf(perf_data: &[u32]) -> Option<Stats> {
+pub fn calculate_perf(perf_data: &[u64]) -> Option<Stats> {
     if perf_data.is_empty() {
         return None;
     }
@@ -87,7 +96,7 @@ pub fn calculate_perf(perf_data: &[u32]) -> Option<Stats> {
 
     let len = data.len();
 
-    let get_p = |p: f64| -> u32 {
+    let get_p = |p: f64| -> u64 {
         // 百分位 → 索引
         let idx = ((p / 100.0) * len as f64).ceil() as usize;
         data[idx.saturating_sub(1).min(len - 1)]
@@ -113,17 +122,14 @@ pub fn calculate_perf(perf_data: &[u32]) -> Option<Stats> {
     })
 }
 
-
 /// 打印纯数据百分位表格
 pub fn print_stats_table(s: &Stats) {
     let headers = [
-        "P10", "P20", "P50", "P90", 
-        "P95", "P96", "P97", "P98", 
-        "P99", "P999", "P100"
+        "P10", "P20", "P50", "P90", "P95", "P96", "P97", "P98", "P99", "P999", "P100",
     ];
 
     // 宽度计算：16个列 * 8字符 = 128
-    let divider = "-".repeat(11*8);
+    let divider = "-".repeat(11 * 8);
 
     // 打印表头
     for h in headers {
@@ -134,9 +140,7 @@ pub fn print_stats_table(s: &Stats) {
 
     // 打印数值
     let values = [
-        s.p10, s.p20, s.p50, s.p90,
-        s.p95, s.p96, s.p97, s.p98, 
-        s.p99, s.p999, s.p100
+        s.p10, s.p20, s.p50, s.p90, s.p95, s.p96, s.p97, s.p98, s.p99, s.p999, s.p100,
     ];
     for v in values {
         print!("{:>8}", v);
@@ -168,7 +172,6 @@ fn make_limit_order(
         price,
         submit_time,
         expire_time: 0,
-        _padding: [0u8; 24],
     }
 }
 
@@ -176,10 +179,22 @@ fn build_concentrated_call_auction_pool(order_count_per_side: usize) -> CallAuct
     let mut pool = CallAuctionPool::new(order_count_per_side * 2);
     for i in 0..order_count_per_side {
         let price = if i % 2 == 0 { 100 } else { 110 };
-        pool.add_order(make_limit_order(1_000_000 + i as u64, OrderSide::Buy, price, 1, i as u64))
-            .expect("benchmark buy order should be valid");
-        pool.add_order(make_limit_order(2_000_000 + i as u64, OrderSide::Sell, price, 1, i as u64))
-            .expect("benchmark sell order should be valid");
+        pool.add_order(make_limit_order(
+            1_000_000 + i as u64,
+            OrderSide::Buy,
+            price,
+            1,
+            i as u64,
+        ))
+        .expect("benchmark buy order should be valid");
+        pool.add_order(make_limit_order(
+            2_000_000 + i as u64,
+            OrderSide::Sell,
+            price,
+            1,
+            i as u64,
+        ))
+        .expect("benchmark sell order should be valid");
     }
     pool
 }
@@ -189,10 +204,22 @@ fn build_distributed_call_auction_pool(order_count_per_side: usize) -> CallAucti
     for i in 0..order_count_per_side {
         let buy_price = 100 + ((i % 128) as u64) * 5;
         let sell_price = 100 + ((i % 128) as u64) * 5;
-        pool.add_order(make_limit_order(3_000_000 + i as u64, OrderSide::Buy, buy_price, 1, i as u64))
-            .expect("benchmark buy order should be valid");
-        pool.add_order(make_limit_order(4_000_000 + i as u64, OrderSide::Sell, sell_price, 1, i as u64))
-            .expect("benchmark sell order should be valid");
+        pool.add_order(make_limit_order(
+            3_000_000 + i as u64,
+            OrderSide::Buy,
+            buy_price,
+            1,
+            i as u64,
+        ))
+        .expect("benchmark buy order should be valid");
+        pool.add_order(make_limit_order(
+            4_000_000 + i as u64,
+            OrderSide::Sell,
+            sell_price,
+            1,
+            i as u64,
+        ))
+        .expect("benchmark sell order should be valid");
     }
     pool
 }
@@ -202,18 +229,23 @@ fn benchmark_call_auction_pool(
     iterations: usize,
     price_tick: u64,
 ) -> CallAuctionBenchResult {
-    let start = Instant::now();
+    let mut total_ns = 0;
     let mut outcome = MatchOutcome::new(template.bids.len().min(template.asks.len()));
 
-    for _ in 0..iterations {
+    for iteration in 0..=iterations {
         let mut pool = CallAuctionPool::new(template.bids.len() + template.asks.len());
         pool.bids.extend(template.bids.iter().cloned());
         pool.asks.extend(template.asks.iter().cloned());
         pool.rebuild_price_levels();
+        let start = Instant::now();
         pool.execute_auction_into(&mut outcome, price_tick, [0; 16], 7, 0);
+        let elapsed = start.elapsed().as_nanos();
+        std::hint::black_box((&pool, &outcome));
+        if iteration != 0 {
+            total_ns += elapsed;
+        }
     }
 
-    let total_ns = start.elapsed().as_nanos();
     CallAuctionBenchResult {
         total_ns,
         per_run_ns: total_ns / iterations as u128,
@@ -243,6 +275,7 @@ pub fn save_call_auction_benchmark_to_file(
 ) -> std::io::Result<String> {
     let path = timestamped_perf_path("call-auction-bench")?;
     let mut file = File::create(&path)?;
+    writeln!(file, "scope=execute_auction_into")?;
     writeln!(file, "order_count_per_side={}", order_count_per_side)?;
     writeln!(file, "iterations={}", iterations)?;
     writeln!(file, "price_tick={}", price_tick)?;

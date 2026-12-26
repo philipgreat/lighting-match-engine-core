@@ -55,57 +55,44 @@ Get up and running in minutes!
 
     This command starts a demo/benchmark run for product `7` with instance tag `AAPL` and seeds a test order book with `50k` bids and `50k` asks.
 
-2.  **See the Magic:**
+### Benchmark contract
 
-  You'll see a match result like this:
+The fixed opening demo runs on a separate book when its prices fit the grid.
+The benchmark seeds N bids and N asks using the configured product, base and tick.
+Each cycle adds a bid, sells into it, adds an ask and buys into it. Each side
+finishes with its original depth. There are 500 warm-up cycles followed by
+500 measured cycles (2,000 submissions, 1,000 trades). The timer excludes
+setup and warm-up. These are synthetic in-process rates.
 
-![test screen shot ](docs/test-screen-shot.png)
+* Use `make notiming` for throughput without individual timing.
+* Use `make` for instrumented throughput and request latency. Each line of
+  the .perf file is elapsed nanoseconds around one submit, including non-fills.
+  A clock may round short intervals to zero. Do not compare to old per-fill files.
+* The auction benchmark times execute_auction_into, excluding pool setup,
+  warm-up and template copying. It includes price discovery and book rebuild.
+* Release uses the portable Cargo profile. Use `make native` for a host-only build.
+* Trade capacity is an initial reservation. Reports can grow without truncation.
 
-  That's an internal match time(core-matching latency) of just **8 nanoseconds** per order execution with 50K asks and bids respectively on An Apple M1 Max Macbook Pro.
+### Order lifecycle
 
-  Code snippet in main.rs
-  
-```rust
-    let start = timer.ns() as u64;
-    
-    
-    for i in 0..count {
+One book serves one product. Active IDs must be unique. Cancellation removes
+the order immediately, keeping FIFO for survivors. A canceled or fully filled
+ID can be reused. Limit orders must lie on the base-relative grid. Dense has an
+upper bound. Market orders ignore price, consume liquidity and never rest.
+Quantities must be positive. Aggregate quantities use u64.
 
-        let  new_order_buy = Order{
-            product_id: 7 ,
-            order_type: ORDER_TYPE_BUY,
-            price:100000000000,
-            price_type: ORDER_PRICE_TYPE_LIMIT,
-            quantity:5,
-            order_id: 1_000_000_000+i,
-            submit_time:100,
-            expire_time:0,
-            
+Opening requires an empty continuous book. Execution is required exactly once.
+Opening leftovers transfer to continuous trading, preserving remaining quantity
+and time priority, with arrival sequence breaking ties. Closing and interruption
+leftovers are returned in `EngineState.auction_remainders` for the caller to drain.
+Existing continuous orders do not participate in those separate pools.
+Cancellation through EngineState is allowed during entry and continuous trading.
 
-        };
-        
-        engine_state.match_order(new_order_buy);
-
-        let new_order_sell = Order{
-            product_id: 7 ,
-            order_type: ORDER_TYPE_SELL,
-            price:1,
-            price_type: ORDER_PRICE_TYPE_LIMIT,
-            quantity:9,
-            order_id: 2_000_000_000+i+1,
-            submit_time:2_000_000_000+i+1,
-            expire_time:0,
-
-        };
-        engine_state.match_order(new_order_sell);
-
-    }
-    let end = timer.ns() as u64;
-    println!("Time consumed {} ns for {} match request.", (end-start),2*count);
-    println!("Speed: {} match results per second.", ( (1_000_000_000)*(2*count ) ) /(end-start));
-
-```
-
+Frames remain 64 bytes. Trade byte 56 identifies mock involvement (1 for mock).
+Status bytes 44..52 retain the two low volume words and 52..60 carry the high
+words in bid/ask order (zero-based, end exclusive, big endian). Consumers must
+read both parts for volumes exceeding u32. Error codes 1003 through 1007 denote
+duplicate ID, product mismatch, zero quantity, resting market order and invalid phase.
 
 ## ⚙️ How It Works
 

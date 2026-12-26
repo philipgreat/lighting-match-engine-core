@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod regression;
+
 pub mod call_auction_pool;
 pub mod dense;
 pub mod factory;

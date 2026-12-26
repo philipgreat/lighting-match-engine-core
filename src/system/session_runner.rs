@@ -27,7 +27,6 @@ fn make_limit_order(
         order_id,
         submit_time,
         expire_time: 0,
-        _padding: [0u8; 24],
     }
 }
 

@@ -1,16 +1,16 @@
 use crate::types::{
-    AnyOrderBook, AuctionKind, AuctionSession, CallAuctionOrderSubmitError, CallAuctionPool,
-    EngineState, MarketPhase, MarketStructureConfig, MatchOutcome, OrderBook,
-    OrderFlags, OrderRequest, OrderSide, OrderSubmitError, PhaseTransitionError, PriceType,
-    SubmitOrderError,
+    AuctionKind, AuctionSession, CallAuctionOrderSubmitError, CallAuctionPool,
+    CallAuctionPoolError, CancelOrder, EngineState, MarketPhase, MarketStructureConfig,
+    MatchOutcome, OrderBook, OrderBookError, OrderFlags, OrderRequest, OrderSide, OrderSubmitError,
+    PhaseTransitionError, PriceType, SubmitOrderError,
 };
 
-use std::sync::Arc;
 use std::mem;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-impl EngineState {
-    pub fn new(instance_tag: [u8; 16], product_id: u16, order_book: AnyOrderBook) -> Self {
+impl<B: OrderBook> EngineState<B> {
+    pub fn new(instance_tag: [u8; 16], product_id: u16, order_book: B) -> Self {
         Self::new_with_market_structure(
             instance_tag,
             product_id,
@@ -22,7 +22,7 @@ impl EngineState {
     pub fn new_with_market_structure(
         instance_tag: [u8; 16],
         product_id: u16,
-        order_book: AnyOrderBook,
+        order_book: B,
         market_structure: MarketStructureConfig,
     ) -> Self {
         let now_nanos = SystemTime::now()
@@ -34,6 +34,7 @@ impl EngineState {
             instance_tag,
             product_id,
             order_book,
+            auction_remainders: Vec::new(),
             market_structure,
             phase: MarketPhase::PreOpen,
             active_auction: None,
@@ -49,6 +50,18 @@ impl EngineState {
 
     pub fn match_order(&mut self, new_order: OrderRequest) -> Result<(), OrderSubmitError> {
         self.total_received_orders += 1;
+        if self.phase != MarketPhase::ContinuousTrading {
+            return Err(OrderSubmitError {
+                order: new_order,
+                source: OrderBookError::InvalidPhase,
+            });
+        }
+        if new_order.product_id != self.product_id {
+            return Err(OrderSubmitError {
+                order: new_order,
+                source: OrderBookError::WrongProduct,
+            });
+        }
         self.order_book.match_order(new_order)?;
         self.matched_orders += self.order_book.last_outcome().total_count() as u64;
         Ok(())
@@ -63,6 +76,20 @@ impl EngineState {
                 .match_order(new_order)
                 .map_err(SubmitOrderError::Continuous),
             phase => Err(SubmitOrderError::InvalidPhase { phase }),
+        }
+    }
+
+    pub fn cancel_order(&mut self, cancel: &CancelOrder) -> bool {
+        if cancel.product_id != self.product_id {
+            return false;
+        }
+        match self.phase {
+            MarketPhase::ContinuousTrading => self.order_book.cancel_order(cancel.order_id),
+            MarketPhase::AuctionOrderEntry(_) => self
+                .active_auction
+                .as_mut()
+                .is_some_and(|session| session.pool.cancel_order(cancel)),
+            _ => false,
         }
     }
 
@@ -84,19 +111,35 @@ impl EngineState {
                     .frozen_at = Some(current_ts);
             }
             (MarketPhase::AuctionFrozen(current), MarketPhase::AuctionMatching(next_kind))
-                if current == next_kind =>
-            {}
-            (MarketPhase::AuctionMatching(AuctionKind::Opening), MarketPhase::ContinuousTrading) => {
-                self.active_auction = None;
-            }
-            (MarketPhase::AuctionMatching(AuctionKind::Closing), MarketPhase::Closed) => {
-                self.active_auction = None;
-            }
+                if current == next_kind => {}
             (
-                MarketPhase::AuctionMatching(AuctionKind::VolatilityInterruption),
+                MarketPhase::AuctionMatching(
+                    AuctionKind::Opening | AuctionKind::VolatilityInterruption,
+                ),
                 MarketPhase::ContinuousTrading,
-            ) => {
-                self.active_auction = None;
+            )
+            | (MarketPhase::AuctionMatching(AuctionKind::Closing), MarketPhase::Closed) => {
+                let session = self
+                    .active_auction
+                    .as_ref()
+                    .ok_or(PhaseTransitionError::MissingActiveAuction { phase: self.phase })?;
+                if session.matched_at.is_none() {
+                    return Err(PhaseTransitionError::AuctionNotExecuted);
+                }
+                if session.kind == AuctionKind::Opening && !self.order_book.is_empty() {
+                    return Err(PhaseTransitionError::OpeningBookNotEmpty);
+                }
+                let session = self.active_auction.take().unwrap();
+                if session.kind == AuctionKind::Opening {
+                    self.order_book.reserve(session.pool.order_map.len());
+                    for order in session.pool.take_remainders() {
+                        self.order_book.restore(order);
+                    }
+                } else {
+                    // Never seed potentially crossed leftovers onto an existing book.
+                    self.auction_remainders
+                        .extend(session.pool.take_remainders());
+                }
             }
             (MarketPhase::ContinuousTrading, MarketPhase::AuctionOrderEntry(kind)) => {
                 self.ensure_auction_kind_enabled(kind)?;
@@ -120,10 +163,26 @@ impl EngineState {
         new_order: OrderRequest,
     ) -> Result<(), CallAuctionOrderSubmitError> {
         self.total_received_orders += 1;
-        self.active_auction_mut(self.phase)
-            .expect("queue_call_auction_order requires an active auction session")
-            .pool
-            .add_order(new_order)
+        let validation = if !matches!(self.phase, MarketPhase::AuctionOrderEntry(_)) {
+            Err(OrderBookError::InvalidPhase)
+        } else if new_order.product_id != self.product_id {
+            Err(OrderBookError::WrongProduct)
+        } else {
+            self.order_book.validate(&new_order)
+        };
+        if let Err(error) = validation {
+            return Err(CallAuctionOrderSubmitError {
+                order: new_order,
+                source: CallAuctionPoolError::InvalidOrder(error),
+            });
+        }
+        let Some(session) = self.active_auction.as_mut() else {
+            return Err(CallAuctionOrderSubmitError {
+                order: new_order,
+                source: CallAuctionPoolError::InvalidOrder(OrderBookError::InvalidPhase),
+            });
+        };
+        session.pool.add_order(new_order)
     }
 
     pub fn execute_call_auction(
@@ -133,10 +192,16 @@ impl EngineState {
     ) -> Result<&MatchOutcome, PhaseTransitionError> {
         match self.phase {
             MarketPhase::AuctionMatching(kind) => {
+                if price_tick == 0 || price_tick != self.order_book.grid().1 {
+                    return Err(PhaseTransitionError::TickMismatch);
+                }
                 let instance_tag = self.instance_tag;
                 let product_id = self.product_id;
                 let trade_count = {
                     let session = self.active_auction_mut(MarketPhase::AuctionMatching(kind))?;
+                    if session.matched_at.is_some() {
+                        return Err(PhaseTransitionError::AuctionAlreadyExecuted);
+                    }
                     session.pool.execute_auction_into(
                         &mut session.last_outcome,
                         price_tick,
@@ -159,10 +224,7 @@ impl EngineState {
         self.active_auction.as_ref()
     }
 
-    fn ensure_auction_kind_enabled(
-        &self,
-        kind: AuctionKind,
-    ) -> Result<(), PhaseTransitionError> {
+    fn ensure_auction_kind_enabled(&self, kind: AuctionKind) -> Result<(), PhaseTransitionError> {
         let enabled = match kind {
             AuctionKind::Opening => self.market_structure.has_opening_auction,
             AuctionKind::Closing => self.market_structure.has_closing_auction,
@@ -185,13 +247,18 @@ impl EngineState {
             return Err(PhaseTransitionError::ActiveAuctionAlreadyExists { kind: active.kind });
         }
 
+        if kind == AuctionKind::Opening && !self.order_book.is_empty() {
+            return Err(PhaseTransitionError::OpeningBookNotEmpty);
+        }
+        let mut pool = CallAuctionPool::new(1000);
+        pool.price_origin = self.order_book.grid().0;
         self.active_auction = Some(AuctionSession {
             kind,
-            pool: CallAuctionPool::new(1000),
+            pool,
             started_at: current_ts,
             frozen_at: None,
             matched_at: None,
-            last_outcome: MatchOutcome::new(0),
+            last_outcome: MatchOutcome::new(1000),
         });
         Ok(())
     }
@@ -217,13 +284,23 @@ impl EngineState {
         match self.phase {
             MarketPhase::AuctionMatching(kind) => {
                 let session = self.active_auction_mut(MarketPhase::AuctionMatching(kind))?;
-                Ok(mem::replace(&mut session.last_outcome, MatchOutcome::new(0)))
+                if session.matched_at.is_none() {
+                    return Err(PhaseTransitionError::AuctionNotExecuted);
+                }
+                Ok(mem::replace(
+                    &mut session.last_outcome,
+                    MatchOutcome::new(0),
+                ))
             }
             phase => Err(PhaseTransitionError::InvalidPhaseForAuctionExecution { phase }),
         }
     }
 
-    pub fn load_sample_test_book(&mut self, test_order_book_size: u32) -> Result<(), OrderSubmitError> {
+    pub fn load_sample_test_book(
+        &mut self,
+        test_order_book_size: u32,
+    ) -> Result<(), OrderSubmitError> {
+        self.order_book.reserve(test_order_book_size as usize * 2);
         for i in 0..test_order_book_size {
             let order = self.create_buy_order(i);
             self.order_book.seed_order(order)?;
@@ -246,11 +323,10 @@ impl EngineState {
             side: OrderSide::Buy,
             price_type: PriceType::Limit,
             flags: OrderFlags::default(),
-            price: (index + 1) as u64,
+            price: self.order_book.grid().0 + self.order_book.grid().1 * u64::from(index),
             quantity: 2,
             submit_time: time_now,
             expire_time: time_now + 1000 * 1000 * 1000 * 1000 * 10,
-            _padding: [0u8; 24],
         }
     }
 
@@ -262,15 +338,15 @@ impl EngineState {
 
         OrderRequest {
             product_id: self.product_id,
-            order_id: (size + index + 1) as u64,
+            order_id: u64::from(size) + u64::from(index) + 1,
             side: OrderSide::Sell,
             price_type: PriceType::Limit,
             flags: OrderFlags::default(),
-            price: (size + 1 + index) as u64,
+            price: self.order_book.grid().0
+                + self.order_book.grid().1 * (u64::from(size) + u64::from(index)),
             quantity: 2,
             submit_time: time_now,
             expire_time: time_now + 1000 * 1000 * 1000 * 1000 * 10,
-            _padding: [0u8; 24],
         }
     }
 }
@@ -284,9 +360,7 @@ impl StatusBroadcaster {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        AnyOrderBook, CallAuctionPoolError, OrderBookError, PhaseTransitionError,
-    };
+    use crate::types::{AnyOrderBook, CallAuctionPoolError, OrderBookError, PhaseTransitionError};
 
     #[test]
     fn engine_state_wraps_order_book_error_with_order_context() {
@@ -303,9 +377,11 @@ mod tests {
             quantity: 1,
             submit_time: 0,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
 
+        state
+            .transition_to(MarketPhase::ContinuousTrading, 0)
+            .unwrap();
         let err = state.match_order(order.clone()).unwrap_err();
         assert_eq!(err.order.order_id, 99);
         assert_eq!(err.order.product_id, 7);
@@ -337,7 +413,6 @@ mod tests {
             quantity: 1,
             submit_time: 0,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
 
         let err = state.queue_call_auction_order(order.clone()).unwrap_err();
@@ -369,7 +444,6 @@ mod tests {
             quantity: 3,
             submit_time: 1,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
         let sell = OrderRequest {
             product_id: 7,
@@ -381,7 +455,6 @@ mod tests {
             quantity: 3,
             submit_time: 2,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
 
         state.queue_call_auction_order(buy).unwrap();
@@ -449,7 +522,6 @@ mod tests {
             quantity: 1,
             submit_time: 1,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
         let continuous_order = OrderRequest {
             product_id: 7,
@@ -461,7 +533,6 @@ mod tests {
             quantity: 1,
             submit_time: 2,
             expire_time: 0,
-            _padding: [0u8; 24],
         };
 
         assert!(matches!(

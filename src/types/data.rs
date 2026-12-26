@@ -1,8 +1,8 @@
 use ahash::AHashMap;
-use std::error::Error;
-use std::fmt;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::error::Error;
+use std::fmt;
 
 use crate::timer::HighResolutionTimer;
 
@@ -83,8 +83,9 @@ pub struct OrderRequest {
     pub price: u64,
     pub submit_time: u64,
     pub expire_time: u64,
-    pub _padding: [u8; 24],
 }
+
+const _: () = assert!(std::mem::size_of::<OrderRequest>() == 64);
 
 #[derive(Debug, Clone)]
 pub struct RestingOrder {
@@ -116,11 +117,11 @@ pub struct BroadcastStats {
     pub matched_orders: u32,
     pub total_received_orders: u32,
     pub start_time: u64,
-    pub total_bid_volumn: u32,
-    pub total_ask_volumn: u32,
+    pub total_bid_volumn: u64,
+    pub total_ask_volumn: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trade {
     pub product_id: u16,
     pub buy_order_id: u64,
@@ -156,8 +157,8 @@ impl MatchOutcome {
         self.trades.push(trade);
     }
 
-    pub fn total_count(&self) -> u32 {
-        self.trades.len() as u32
+    pub fn total_count(&self) -> usize {
+        self.trades.len()
     }
 
     pub fn total_time(&self) -> u64 {
@@ -168,7 +169,7 @@ impl MatchOutcome {
         if self.total_count() == 0 {
             return 0;
         }
-        (self.total_time() / self.total_count() as u64) as u32
+        u32::try_from(self.total_time() / self.trades.len() as u64).unwrap_or(u32::MAX)
     }
 }
 
@@ -186,6 +187,11 @@ pub trait ResultSender: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderBookError {
+    DuplicateId,
+    WrongProduct,
+    ZeroQuantity,
+    MarketCannotRest,
+    InvalidPhase,
     PriceOutOfRange {
         price: u64,
         min_price: u64,
@@ -201,13 +207,18 @@ pub enum OrderBookError {
 impl fmt::Display for OrderBookError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateId => write!(f, "order ID is already active"),
+            Self::WrongProduct => write!(f, "product does not match book"),
+            Self::ZeroQuantity => write!(f, "order quantity must be positive"),
+            Self::MarketCannotRest => write!(f, "market orders cannot rest"),
+            Self::InvalidPhase => write!(f, "order entry is closed"),
             Self::PriceOutOfRange {
                 price,
                 min_price,
                 max_price,
             } => write!(
                 f,
-                "order price {} is out of dense order book range [{}, {}]",
+                "order price {} is out of order book range [{}, {}]",
                 price, min_price, max_price
             ),
             Self::PriceNotOnTick {
@@ -227,14 +238,20 @@ impl Error for OrderBookError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallAuctionPoolError {
+    InvalidOrder(OrderBookError),
     UnsupportedPriceType { price_type: PriceType },
 }
 
 impl fmt::Display for CallAuctionPoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidOrder(error) => error.fmt(f),
             Self::UnsupportedPriceType { price_type } => {
-                write!(f, "call auction only supports limit orders, got {:?}", price_type)
+                write!(
+                    f,
+                    "call auction only supports limit orders, got {:?}",
+                    price_type
+                )
             }
         }
     }
@@ -326,7 +343,11 @@ impl fmt::Display for SubmitOrderError {
             Self::Continuous(err) => write!(f, "{}", err),
             Self::CallAuction(err) => write!(f, "{}", err),
             Self::InvalidPhase { phase } => {
-                write!(f, "order submission is not allowed during phase {:?}", phase)
+                write!(
+                    f,
+                    "order submission is not allowed during phase {:?}",
+                    phase
+                )
             }
         }
     }
@@ -336,38 +357,47 @@ impl Error for SubmitOrderError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhaseTransitionError {
-    InvalidTransition {
-        from: MarketPhase,
-        to: MarketPhase,
-    },
-    UnsupportedAuctionKind {
-        kind: AuctionKind,
-    },
-    MissingActiveAuction {
-        phase: MarketPhase,
-    },
-    ActiveAuctionAlreadyExists {
-        kind: AuctionKind,
-    },
-    InvalidPhaseForAuctionExecution {
-        phase: MarketPhase,
-    },
+    AuctionNotExecuted,
+    AuctionAlreadyExecuted,
+    TickMismatch,
+    OpeningBookNotEmpty,
+    InvalidTransition { from: MarketPhase, to: MarketPhase },
+    UnsupportedAuctionKind { kind: AuctionKind },
+    MissingActiveAuction { phase: MarketPhase },
+    ActiveAuctionAlreadyExists { kind: AuctionKind },
+    InvalidPhaseForAuctionExecution { phase: MarketPhase },
 }
 
 impl fmt::Display for PhaseTransitionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuctionNotExecuted => write!(f, "auction has not executed"),
+            Self::AuctionAlreadyExecuted => write!(f, "auction already executed"),
+            Self::TickMismatch => write!(f, "auction and book ticks must match"),
+            Self::OpeningBookNotEmpty => write!(f, "opening requires an empty continuous book"),
             Self::InvalidTransition { from, to } => {
-                write!(f, "invalid market phase transition from {:?} to {:?}", from, to)
+                write!(
+                    f,
+                    "invalid market phase transition from {:?} to {:?}",
+                    from, to
+                )
             }
             Self::UnsupportedAuctionKind { kind } => {
-                write!(f, "auction kind {:?} is not enabled by market structure", kind)
+                write!(
+                    f,
+                    "auction kind {:?} is not enabled by market structure",
+                    kind
+                )
             }
             Self::MissingActiveAuction { phase } => {
                 write!(f, "phase {:?} requires an active auction session", phase)
             }
             Self::ActiveAuctionAlreadyExists { kind } => {
-                write!(f, "cannot start {:?} auction because another auction session is active", kind)
+                write!(
+                    f,
+                    "cannot start {:?} auction because another auction session is active",
+                    kind
+                )
             }
             Self::InvalidPhaseForAuctionExecution { phase } => {
                 write!(f, "cannot execute call auction during phase {:?}", phase)
@@ -407,6 +437,16 @@ pub struct OrdersBucket {
     pub orders: VecDeque<RestingOrder>,
 }
 
+impl OrdersBucket {
+    // Remove immediately. A canceled slot must never outlive its ID index.
+    pub fn remove_order(&mut self, id: u64) -> Option<u64> {
+        let pos = self.orders.iter().position(|o| o.order_id == id)?;
+        self.orders
+            .remove(pos)
+            .map(|o| u64::from(o.remaining_quantity))
+    }
+}
+
 #[derive(Debug)]
 pub struct DenseOrderBook {
     pub bids: Vec<OrdersBucket>,
@@ -417,10 +457,11 @@ pub struct DenseOrderBook {
     pub base_price: u64,
     pub levels: usize,
     pub order_map: AHashMap<u64, (bool, usize)>,
-    pub total_bid_volume: u32,
-    pub total_ask_volume: u32,
+    pub total_bid_volume: u64,
+    pub total_ask_volume: u64,
     pub last_outcome: MatchOutcome,
     pub timer: HighResolutionTimer,
+    pub product_id: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -430,15 +471,22 @@ pub struct SparseOrderBook {
     pub order_map: AHashMap<u64, (bool, u64)>,
     pub empty_bid_prices_buf: Vec<u64>,
     pub empty_ask_prices_buf: Vec<u64>,
-    pub total_bid_volume: u32,
-    pub total_ask_volume: u32,
+    pub total_bid_volume: u64,
+    pub total_ask_volume: u64,
     pub last_outcome: MatchOutcome,
     pub tick: u64,
     pub base_price: u64,
     pub timer: HighResolutionTimer,
+    pub product_id: Option<u16>,
 }
 
 pub trait OrderBook: Send {
+    fn validate(&self, order: &OrderRequest) -> Result<(), OrderBookError>;
+    fn grid(&self) -> (u64, u64);
+    fn reserve(&mut self, additional: usize);
+    fn is_empty(&self) -> bool;
+    /// Only for validated, uncrossed opening remainders. Keeps original quantity.
+    fn restore(&mut self, order: RestingOrder);
     fn seed_order(&mut self, order: OrderRequest) -> Result<(), OrderSubmitError>;
     fn match_order(&mut self, incoming: OrderRequest) -> Result<(), OrderSubmitError>;
     fn cancel_order(&mut self, order_id: u64) -> bool;
@@ -457,11 +505,44 @@ impl AnyOrderBook {
     }
 
     pub fn sparse(tick: u64, base_price: u64, max_levels: usize, trade_cap: usize) -> Self {
-        Self::Sparse(SparseOrderBook::new(tick, base_price, max_levels, trade_cap))
+        Self::Sparse(SparseOrderBook::new(
+            tick, base_price, max_levels, trade_cap,
+        ))
     }
 }
 
 impl OrderBook for AnyOrderBook {
+    fn validate(&self, order: &OrderRequest) -> Result<(), OrderBookError> {
+        match self {
+            Self::Dense(b) => b.validate(order),
+            Self::Sparse(b) => b.validate(order),
+        }
+    }
+    fn grid(&self) -> (u64, u64) {
+        match self {
+            Self::Dense(b) => b.grid(),
+            Self::Sparse(b) => b.grid(),
+        }
+    }
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Dense(b) => b.reserve(additional),
+            Self::Sparse(b) => b.reserve(additional),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Dense(b) => b.is_empty(),
+            Self::Sparse(b) => b.is_empty(),
+        }
+    }
+    fn restore(&mut self, order: RestingOrder) {
+        match self {
+            Self::Dense(b) => b.restore(order),
+            Self::Sparse(b) => b.restore(order),
+        }
+    }
+
     fn seed_order(&mut self, order: OrderRequest) -> Result<(), OrderSubmitError> {
         match self {
             Self::Dense(book) => book.seed_order(order),
@@ -492,10 +573,12 @@ impl OrderBook for AnyOrderBook {
 }
 
 #[derive(Debug)]
-pub struct EngineState {
+pub struct EngineState<B: OrderBook = AnyOrderBook> {
     pub instance_tag: [u8; 16],
     pub product_id: u16,
-    pub order_book: AnyOrderBook,
+    pub order_book: B,
+    /// Closing and interruption leftovers are returned for explicit disposition.
+    pub auction_remainders: Vec<RestingOrder>,
     pub market_structure: MarketStructureConfig,
     pub phase: MarketPhase,
     pub active_auction: Option<AuctionSession>,
@@ -506,15 +589,19 @@ pub struct EngineState {
 
 #[derive(Debug)]
 pub struct CallAuctionPool {
+    pub product_id: Option<u16>,
+    pub price_origin: u64,
+    pub next_sequence: u64,
     pub bids: Vec<RestingOrder>,
     pub asks: Vec<RestingOrder>,
-    pub order_map: AHashMap<u64, (bool, usize)>,
-    pub bid_volume_by_price: BTreeMap<u64, u32>,
-    pub ask_volume_by_price: BTreeMap<u64, u32>,
+    // Side, physical index, arrival order (unchanged on swap_remove).
+    pub order_map: AHashMap<u64, (bool, usize, u64)>,
+    pub bid_volume_by_price: BTreeMap<u64, u64>,
+    pub ask_volume_by_price: BTreeMap<u64, u64>,
     pub raw_prices_buf: Vec<u64>,
     pub critical_ticks_buf: Vec<u64>,
-    pub bid_levels_buf: Vec<(u64, u32)>,
-    pub ask_levels_buf: Vec<(u64, u32)>,
+    pub bid_levels_buf: Vec<(u64, u64)>,
+    pub ask_levels_buf: Vec<(u64, u64)>,
     pub eligible_bid_orders_by_price: BTreeMap<u64, Vec<RestingOrder>>,
     pub eligible_ask_orders_by_price: BTreeMap<u64, Vec<RestingOrder>>,
     pub drained_bids_buf: Vec<RestingOrder>,
@@ -536,6 +623,23 @@ pub struct AuctionSession {
 }
 
 impl OrderRequest {
+    pub fn validate_identity(
+        &self,
+        product: Option<u16>,
+        duplicate: bool,
+    ) -> Result<(), OrderBookError> {
+        if product.is_some_and(|p| p != self.product_id) {
+            return Err(OrderBookError::WrongProduct);
+        }
+        if self.quantity == 0 {
+            return Err(OrderBookError::ZeroQuantity);
+        }
+        if duplicate {
+            return Err(OrderBookError::DuplicateId);
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn is_buy(&self) -> bool {
         self.side == OrderSide::Buy
