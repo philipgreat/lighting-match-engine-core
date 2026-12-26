@@ -1,7 +1,7 @@
 use crate::types::{
-    BroadcastStats, CancelOrder, MatchOutcome, OrderBookError, OrderFlags, OrderRequest,
-    OrderSide, OrderSubmitError, PriceType, Trade, MESSAGE_TOTAL_SIZE, MSG_ERROR_REPLY,
-    MSG_ORDER_CANCEL, MSG_ORDER_SUBMIT, MSG_STATUS_BROADCAST, MSG_TRADE_BROADCAST,
+    BroadcastStats, CancelOrder, MESSAGE_TOTAL_SIZE, MSG_ERROR_REPLY, MSG_ORDER_CANCEL,
+    MSG_ORDER_SUBMIT, MSG_STATUS_BROADCAST, MSG_TRADE_BROADCAST, MatchOutcome, OrderBookError,
+    OrderFlags, OrderRequest, OrderSide, OrderSubmitError, PriceType, Trade,
 };
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub struct TradeBroadcast {
     pub sell_order_id: u64,
     pub price: u64,
     pub quantity: u32,
+    pub involves_mock_order: bool,
     pub trade_time_network: u32,
     pub internal_match_time: u32,
 }
@@ -21,6 +22,11 @@ pub struct TradeBroadcast {
 pub enum OrderBookErrorCode {
     PriceOutOfRange = 1001,
     PriceNotOnTick = 1002,
+    DuplicateId = 1003,
+    WrongProduct = 1004,
+    ZeroQuantity = 1005,
+    MarketCannotRest = 1006,
+    InvalidPhase = 1007,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +58,13 @@ impl OrderBookErrorReply {
 
 pub fn map_order_book_error(error: &OrderBookError) -> (OrderBookErrorCode, &'static str) {
     match error {
+        OrderBookError::DuplicateId => (OrderBookErrorCode::DuplicateId, "DUPLICATE_ID"),
+        OrderBookError::WrongProduct => (OrderBookErrorCode::WrongProduct, "WRONG_PRODUCT"),
+        OrderBookError::ZeroQuantity => (OrderBookErrorCode::ZeroQuantity, "ZERO_QUANTITY"),
+        OrderBookError::MarketCannotRest => {
+            (OrderBookErrorCode::MarketCannotRest, "MARKET_CANNOT_REST")
+        }
+        OrderBookError::InvalidPhase => (OrderBookErrorCode::InvalidPhase, "INVALID_PHASE"),
         OrderBookError::PriceOutOfRange { .. } => {
             (OrderBookErrorCode::PriceOutOfRange, "PRICE_OUT_OF_RANGE")
         }
@@ -65,11 +78,7 @@ pub fn format_order_submit_error_cli(error: &OrderSubmitError) -> String {
     let (code, label) = map_order_book_error(&error.source);
     format!(
         "ORDER_REJECT code={} label={} product_id={} order_id={} detail={}",
-        code as u16,
-        label,
-        error.order.product_id,
-        error.order.order_id,
-        error.source
+        code as u16, label, error.order.product_id, error.order.order_id, error.source
     )
 }
 
@@ -87,6 +96,7 @@ impl TradeBroadcast {
             sell_order_id: trade.sell_order_id,
             price: trade.price,
             quantity: trade.quantity,
+            involves_mock_order: trade.involves_mock_order,
             trade_time_network,
             internal_match_time,
         }
@@ -140,12 +150,13 @@ pub fn serialize_trade_broadcast(broadcast: &TradeBroadcast) -> [u8; MESSAGE_TOT
     buf[payload_start + 26..payload_start + 34]
         .copy_from_slice(&broadcast.sell_order_id.to_be_bytes());
     buf[payload_start + 34..payload_start + 42].copy_from_slice(&broadcast.price.to_be_bytes());
-    buf[payload_start + 42..payload_start + 46]
-        .copy_from_slice(&broadcast.quantity.to_be_bytes());
+    buf[payload_start + 42..payload_start + 46].copy_from_slice(&broadcast.quantity.to_be_bytes());
     buf[payload_start + 46..payload_start + 50]
         .copy_from_slice(&broadcast.trade_time_network.to_be_bytes());
     buf[payload_start + 50..payload_start + 54]
         .copy_from_slice(&broadcast.internal_match_time.to_be_bytes());
+    // First reserved byte after the existing trade payload.
+    buf[56] = u8::from(broadcast.involves_mock_order);
     buf[0] = calculate_checksum(&buf);
 
     buf
@@ -174,29 +185,22 @@ pub fn serialize_match_outcome_into(
 ) {
     const BATCH_SIZE: usize = 20;
 
-    batches.clear();
+    batches.resize_with(outcome.trades.len().div_ceil(BATCH_SIZE), Vec::new);
     let shared_internal_match_time = outcome.time_per_trade();
 
-    for chunk in outcome.trades.chunks(BATCH_SIZE) {
-        let mut buf = Vec::with_capacity(MESSAGE_TOTAL_SIZE * chunk.len());
+    for (buf, chunk) in batches.iter_mut().zip(outcome.trades.chunks(BATCH_SIZE)) {
+        buf.clear();
+        buf.reserve(MESSAGE_TOTAL_SIZE * chunk.len());
         for trade in chunk {
-            let broadcast = TradeBroadcast::from_trade(
-                instance_tag,
-                trade,
-                0,
-                shared_internal_match_time,
-            );
+            let broadcast =
+                TradeBroadcast::from_trade(instance_tag, trade, 0, shared_internal_match_time);
             let single = serialize_trade_broadcast(&broadcast);
             buf.extend_from_slice(&single);
         }
-        batches.push(buf);
     }
 }
 
-pub fn serialize_match_outcome(
-    instance_tag: [u8; 16],
-    outcome: &MatchOutcome,
-) -> Vec<Vec<u8>> {
+pub fn serialize_match_outcome(instance_tag: [u8; 16], outcome: &MatchOutcome) -> Vec<Vec<u8>> {
     let mut batches = Vec::new();
     serialize_match_outcome_into(instance_tag, outcome, &mut batches);
     batches
@@ -222,17 +226,19 @@ pub fn serialize_stats_result(stats: &BroadcastStats) -> [u8; MESSAGE_TOTAL_SIZE
     current_idx += 4;
     buf[current_idx..current_idx + 8].copy_from_slice(&stats.start_time.to_be_bytes());
     current_idx += 8;
-    buf[current_idx..current_idx + 4].copy_from_slice(&stats.total_bid_volumn.to_be_bytes());
-    current_idx += 4;
-    buf[current_idx..current_idx + 4].copy_from_slice(&stats.total_ask_volumn.to_be_bytes());
+    // Keep the old low words in place. Formerly reserved bytes hold the high words.
+    let bids = stats.total_bid_volumn.to_be_bytes();
+    let asks = stats.total_ask_volumn.to_be_bytes();
+    buf[current_idx..current_idx + 4].copy_from_slice(&bids[4..]);
+    buf[current_idx + 4..current_idx + 8].copy_from_slice(&asks[4..]);
+    buf[current_idx + 8..current_idx + 12].copy_from_slice(&bids[..4]);
+    buf[current_idx + 12..current_idx + 16].copy_from_slice(&asks[..4]);
     buf[0] = calculate_checksum(&buf);
 
     buf
 }
 
-pub fn unpack_message_payload(
-    buf: &[u8; MESSAGE_TOTAL_SIZE],
-) -> Result<(u8, &[u8]), &'static str> {
+pub fn unpack_message_payload(buf: &[u8; MESSAGE_TOTAL_SIZE]) -> Result<(u8, &[u8]), &'static str> {
     if buf.len() != MESSAGE_TOTAL_SIZE {
         return Err("Buffer size mismatch");
     }
@@ -265,7 +271,6 @@ pub fn deserialize_order(payload: &[u8]) -> Result<OrderRequest, &'static str> {
         flags: OrderFlags { is_mock },
         submit_time: u64::from_be_bytes(payload[24..32].try_into().unwrap()),
         expire_time: u64::from_be_bytes(payload[32..40].try_into().unwrap()),
-        _padding: [0u8; 24],
     })
 }
 
@@ -283,7 +288,10 @@ pub fn deserialize_cancel_order(payload: &[u8]) -> Result<CancelOrder, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{MatchOutcome, OrderBookError, OrderFlags, OrderRequest, OrderSide, OrderSubmitError, PriceType, Trade};
+    use crate::types::{
+        MatchOutcome, OrderBookError, OrderFlags, OrderRequest, OrderSide, OrderSubmitError,
+        PriceType, Trade,
+    };
 
     fn sample_order() -> OrderRequest {
         OrderRequest {
@@ -296,7 +304,6 @@ mod tests {
             price: 105,
             submit_time: 0,
             expire_time: 0,
-            _padding: [0u8; 24],
         }
     }
 
@@ -307,14 +314,20 @@ mod tests {
             min_price: 100,
             max_price: 130,
         });
-        assert_eq!(range, (OrderBookErrorCode::PriceOutOfRange, "PRICE_OUT_OF_RANGE"));
+        assert_eq!(
+            range,
+            (OrderBookErrorCode::PriceOutOfRange, "PRICE_OUT_OF_RANGE")
+        );
 
         let tick = map_order_book_error(&OrderBookError::PriceNotOnTick {
             price: 105,
             base_price: 100,
             tick: 10,
         });
-        assert_eq!(tick, (OrderBookErrorCode::PriceNotOnTick, "PRICE_NOT_ON_TICK"));
+        assert_eq!(
+            tick,
+            (OrderBookErrorCode::PriceNotOnTick, "PRICE_NOT_ON_TICK")
+        );
     }
 
     #[test]

@@ -184,9 +184,9 @@ fn calibrate_tsc_with_monotonic() -> u64 {
         _mm_lfence();
 
         let delta_tsc = tsc_end - tsc_start;
-        let delta_ns =
-            (ts_end.tv_sec - ts_start.tv_sec) as u128 * 1_000_000_000u128 +
-            (ts_end.tv_nsec - ts_start.tv_nsec) as u128;
+        // The subsecond component can decrease across a second boundary.
+        let delta_ns = ((ts_end.tv_sec - ts_start.tv_sec) as i128 * 1_000_000_000
+            + (ts_end.tv_nsec - ts_start.tv_nsec) as i128) as u128;
 
         (delta_tsc as u128 * 1_000_000_000u128 / delta_ns) as u64
     }

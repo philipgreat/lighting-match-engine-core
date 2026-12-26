@@ -3,17 +3,17 @@ use std::cmp::Ordering;
 use std::cmp::min;
 
 impl CallAuctionPool {
-    fn add_volume(volume_map: &mut std::collections::BTreeMap<u64, u32>, price: u64, qty: u32) {
-        *volume_map.entry(price).or_insert(0) += qty;
+    fn add_volume(volume_map: &mut std::collections::BTreeMap<u64, u64>, price: u64, qty: u32) {
+        *volume_map.entry(price).or_insert(0) += u64::from(qty);
     }
 
     fn subtract_volume(
-        volume_map: &mut std::collections::BTreeMap<u64, u32>,
+        volume_map: &mut std::collections::BTreeMap<u64, u64>,
         price: u64,
         qty: u32,
     ) {
         if let Some(level_qty) = volume_map.get_mut(&price) {
-            *level_qty -= qty;
+            *level_qty -= u64::from(qty);
             if *level_qty == 0 {
                 volume_map.remove(&price);
             }
@@ -22,32 +22,54 @@ impl CallAuctionPool {
 
     pub(crate) fn rebuild_price_levels(&mut self) {
         self.order_map.clear();
+        self.next_sequence = 0;
         self.bid_volume_by_price.clear();
         self.ask_volume_by_price.clear();
 
         for (idx, order) in self.bids.iter().enumerate() {
             if order.is_active() {
-                self.order_map.insert(order.order_id, (true, idx));
-                Self::add_volume(&mut self.bid_volume_by_price, order.price, order.remaining_quantity);
+                self.order_map
+                    .insert(order.order_id, (true, idx, self.next_sequence));
+                self.next_sequence += 1;
+                Self::add_volume(
+                    &mut self.bid_volume_by_price,
+                    order.price,
+                    order.remaining_quantity,
+                );
             }
         }
 
         for (idx, order) in self.asks.iter().enumerate() {
             if order.is_active() {
-                self.order_map.insert(order.order_id, (false, idx));
-                Self::add_volume(&mut self.ask_volume_by_price, order.price, order.remaining_quantity);
+                self.order_map
+                    .insert(order.order_id, (false, idx, self.next_sequence));
+                self.next_sequence += 1;
+                Self::add_volume(
+                    &mut self.ask_volume_by_price,
+                    order.price,
+                    order.remaining_quantity,
+                );
             }
         }
     }
 
-    fn sort_eligible_levels(levels: &mut std::collections::BTreeMap<u64, Vec<RestingOrder>>) {
-        for orders in levels.values_mut() {
-            orders.sort_by_key(|order| order.submit_time);
-        }
+    pub(crate) fn take_remainders(mut self) -> impl Iterator<Item = RestingOrder> {
+        let index = &self.order_map;
+        let priority = |a: &RestingOrder, b: &RestingOrder| {
+            a.submit_time
+                .cmp(&b.submit_time)
+                .then_with(|| index[&a.order_id].2.cmp(&index[&b.order_id].2))
+        };
+        self.bids.sort_unstable_by(priority);
+        self.asks.sort_unstable_by(priority);
+        self.bids.into_iter().chain(self.asks)
     }
 
     pub fn new(init_size: usize) -> Self {
         Self {
+            product_id: None,
+            price_origin: 0,
+            next_sequence: 0,
             bids: Vec::with_capacity(init_size),
             asks: Vec::with_capacity(init_size),
             order_map: ahash::AHashMap::with_capacity(init_size),
@@ -73,12 +95,21 @@ impl CallAuctionPool {
             let price_type = order.price_type;
             return Err(CallAuctionOrderSubmitError {
                 order,
-                source: CallAuctionPoolError::UnsupportedPriceType {
-                    price_type,
-                },
+                source: CallAuctionPoolError::UnsupportedPriceType { price_type },
             });
         }
 
+        if let Err(error) = order.validate_identity(
+            self.product_id,
+            self.order_map.contains_key(&order.order_id),
+        ) {
+            return Err(CallAuctionOrderSubmitError {
+                order,
+                source: CallAuctionPoolError::InvalidOrder(error),
+            });
+        }
+        self.product_id = Some(order.product_id);
+        self.next_sequence += 1;
         let resting = order.into_resting_order();
         if resting.is_buy() {
             Self::add_volume(
@@ -86,7 +117,10 @@ impl CallAuctionPool {
                 resting.price,
                 resting.remaining_quantity,
             );
-            self.order_map.insert(resting.order_id, (true, self.bids.len()));
+            self.order_map.insert(
+                resting.order_id,
+                (true, self.bids.len(), self.next_sequence),
+            );
             self.bids.push(resting);
         } else if resting.is_sell() {
             Self::add_volume(
@@ -94,21 +128,26 @@ impl CallAuctionPool {
                 resting.price,
                 resting.remaining_quantity,
             );
-            self.order_map.insert(resting.order_id, (false, self.asks.len()));
+            self.order_map.insert(
+                resting.order_id,
+                (false, self.asks.len(), self.next_sequence),
+            );
             self.asks.push(resting);
         }
 
         Ok(())
     }
 
-    pub fn calculate_match_price_final(&mut self, price_tick: u64) -> Option<(u64, u32)> {
+    pub fn calculate_match_price_final(&mut self, price_tick: u64) -> Option<(u64, u64)> {
         if self.bids.is_empty() || self.asks.is_empty() || price_tick == 0 {
             return None;
         }
 
         self.raw_prices_buf.clear();
-        self.raw_prices_buf.extend(self.bid_volume_by_price.keys().copied());
-        self.raw_prices_buf.extend(self.ask_volume_by_price.keys().copied());
+        self.raw_prices_buf
+            .extend(self.bid_volume_by_price.keys().copied());
+        self.raw_prices_buf
+            .extend(self.ask_volume_by_price.keys().copied());
         if self.raw_prices_buf.is_empty() {
             return None;
         }
@@ -117,10 +156,15 @@ impl CallAuctionPool {
 
         self.critical_ticks_buf.clear();
         for &price in &self.raw_prices_buf {
-            let base = (price / price_tick) * price_tick;
+            let Some(offset) = price.checked_sub(self.price_origin) else {
+                continue;
+            };
+            let base = price - offset % price_tick;
             self.critical_ticks_buf.push(base);
-            self.critical_ticks_buf.push(base + price_tick);
-            if base >= price_tick {
+            if let Some(next) = base.checked_add(price_tick) {
+                self.critical_ticks_buf.push(next);
+            }
+            if offset >= price_tick {
                 self.critical_ticks_buf.push(base - price_tick);
             }
         }
@@ -128,23 +172,26 @@ impl CallAuctionPool {
         self.critical_ticks_buf.dedup();
 
         self.bid_levels_buf.clear();
-        self.bid_levels_buf
-            .extend(self.bid_volume_by_price.iter().rev().map(|(&price, &qty)| (price, qty)));
+        self.bid_levels_buf.extend(
+            self.bid_volume_by_price
+                .iter()
+                .rev()
+                .map(|(&price, &qty)| (price, qty)),
+        );
         self.ask_levels_buf.clear();
-        self.ask_levels_buf
-            .extend(self.ask_volume_by_price.iter().map(|(&price, &qty)| (price, qty)));
+        self.ask_levels_buf.extend(
+            self.ask_volume_by_price
+                .iter()
+                .map(|(&price, &qty)| (price, qty)),
+        );
 
         let mut best_price = 0u64;
-        let mut max_volume = 0u32;
-        let mut min_imbalance = u32::MAX;
+        let mut max_volume = 0u64;
+        let mut min_imbalance = u64::MAX;
         let mut has_candidate = false;
 
-        let mut total_bid_volume: u32 = self
-            .bid_levels_buf
-            .iter()
-            .map(|(_, qty)| *qty)
-            .sum();
-        let mut total_ask_volume: u32 = 0;
+        let mut total_bid_volume: u64 = self.bid_levels_buf.iter().map(|(_, qty)| *qty).sum();
+        let mut total_ask_volume: u64 = 0;
         let mut ask_idx = 0;
         let mut bid_ptr = self.bid_levels_buf.len();
 
@@ -196,8 +243,8 @@ impl CallAuctionPool {
     fn prefer_price_on_tie(
         candidate_price: u64,
         current_best_price: u64,
-        total_bid_volume: u32,
-        total_ask_volume: u32,
+        total_bid_volume: u64,
+        total_ask_volume: u64,
     ) -> bool {
         match total_bid_volume.cmp(&total_ask_volume) {
             Ordering::Greater => candidate_price > current_best_price,
@@ -216,10 +263,11 @@ impl CallAuctionPool {
     ) {
         outcome.reset(current_ts);
 
-        let (match_price, mut total_volume_to_match) = match self.calculate_match_price_final(price_tick) {
-            Some(result) => result,
-            None => return,
-        };
+        let (match_price, mut total_volume_to_match) =
+            match self.calculate_match_price_final(price_tick) {
+                Some(result) => result,
+                None => return,
+            };
 
         self.drained_bids_buf.clear();
         self.drained_bids_buf.extend(self.bids.drain(..));
@@ -238,7 +286,15 @@ impl CallAuctionPool {
                 self.remaining_bids_buf.push(order);
             }
         }
-        Self::sort_eligible_levels(&mut self.eligible_bid_orders_by_price);
+        for orders in self.eligible_bid_orders_by_price.values_mut() {
+            orders.sort_unstable_by(|a, b| {
+                a.submit_time.cmp(&b.submit_time).then_with(|| {
+                    self.order_map[&a.order_id]
+                        .2
+                        .cmp(&self.order_map[&b.order_id].2)
+                })
+            });
+        }
 
         self.drained_asks_buf.clear();
         self.drained_asks_buf.extend(self.asks.drain(..));
@@ -257,7 +313,15 @@ impl CallAuctionPool {
                 self.remaining_asks_buf.push(order);
             }
         }
-        Self::sort_eligible_levels(&mut self.eligible_ask_orders_by_price);
+        for orders in self.eligible_ask_orders_by_price.values_mut() {
+            orders.sort_unstable_by(|a, b| {
+                a.submit_time.cmp(&b.submit_time).then_with(|| {
+                    self.order_map[&a.order_id]
+                        .2
+                        .cmp(&self.order_map[&b.order_id].2)
+                })
+            });
+        }
 
         let bid_prices_desc: Vec<u64> = self
             .eligible_bid_orders_by_price
@@ -265,11 +329,7 @@ impl CallAuctionPool {
             .copied()
             .rev()
             .collect();
-        let ask_prices_asc: Vec<u64> = self
-            .eligible_ask_orders_by_price
-            .keys()
-            .copied()
-            .collect();
+        let ask_prices_asc: Vec<u64> = self.eligible_ask_orders_by_price.keys().copied().collect();
         let mut bid_level_idx = 0usize;
         let mut ask_level_idx = 0usize;
         let mut bid_order_idx = 0usize;
@@ -286,7 +346,9 @@ impl CallAuctionPool {
                 .eligible_bid_orders_by_price
                 .get_mut(&bid_price)
                 .expect("bid level must exist");
-            while bid_order_idx < bid_orders.len() && bid_orders[bid_order_idx].remaining_quantity == 0 {
+            while bid_order_idx < bid_orders.len()
+                && bid_orders[bid_order_idx].remaining_quantity == 0
+            {
                 bid_order_idx += 1;
             }
             if bid_order_idx >= bid_orders.len() {
@@ -299,7 +361,9 @@ impl CallAuctionPool {
                 .eligible_ask_orders_by_price
                 .get_mut(&ask_price)
                 .expect("ask level must exist");
-            while ask_order_idx < ask_orders.len() && ask_orders[ask_order_idx].remaining_quantity == 0 {
+            while ask_order_idx < ask_orders.len()
+                && ask_orders[ask_order_idx].remaining_quantity == 0
+            {
                 ask_order_idx += 1;
             }
             if ask_order_idx >= ask_orders.len() {
@@ -310,10 +374,8 @@ impl CallAuctionPool {
 
             let bid = &mut bid_orders[bid_order_idx];
             let ask = &mut ask_orders[ask_order_idx];
-            let match_qty = min(
-                bid.remaining_quantity,
-                min(ask.remaining_quantity, total_volume_to_match),
-            );
+            let match_qty = min(bid.remaining_quantity, ask.remaining_quantity)
+                .min(u32::try_from(total_volume_to_match).unwrap_or(u32::MAX));
 
             if match_qty > 0 {
                 outcome.add_trade(Trade {
@@ -327,7 +389,7 @@ impl CallAuctionPool {
 
                 bid.remaining_quantity -= match_qty;
                 ask.remaining_quantity -= match_qty;
-                total_volume_to_match -= match_qty;
+                total_volume_to_match -= u64::from(match_qty);
             }
 
             if bid.remaining_quantity == 0 {
@@ -338,6 +400,9 @@ impl CallAuctionPool {
             }
         }
 
+        let key = |o: &RestingOrder| self.order_map[&o.order_id].2;
+        self.remaining_bids_buf.sort_unstable_by_key(key);
+        self.remaining_asks_buf.sort_unstable_by_key(key);
         self.bids.extend(self.remaining_bids_buf.drain(..));
         for (_, orders) in self.eligible_bid_orders_by_price.iter_mut().rev() {
             for order in orders.drain(..) {
@@ -366,21 +431,36 @@ impl CallAuctionPool {
         product_id: u16,
         current_ts: u64,
     ) -> MatchOutcome {
-        let mut outcome = MatchOutcome::new(self.eligible_bids_buf.capacity().min(self.eligible_asks_buf.capacity()));
-        self.execute_auction_into(&mut outcome, price_tick, instance_tag, product_id, current_ts);
+        let mut outcome = MatchOutcome::new(
+            self.eligible_bids_buf
+                .capacity()
+                .min(self.eligible_asks_buf.capacity()),
+        );
+        self.execute_auction_into(
+            &mut outcome,
+            price_tick,
+            instance_tag,
+            product_id,
+            current_ts,
+        );
         outcome
     }
 
     pub fn clear(&mut self) {
+        self.product_id = None;
         self.bids.clear();
         self.asks.clear();
         self.order_map.clear();
+        self.next_sequence = 0;
         self.bid_volume_by_price.clear();
         self.ask_volume_by_price.clear();
     }
 
     pub fn cancel_order(&mut self, cancel: &CancelOrder) -> bool {
-        let (is_buy, idx) = match self.order_map.remove(&cancel.order_id) {
+        if self.product_id != Some(cancel.product_id) {
+            return false;
+        }
+        let (is_buy, idx, _) = match self.order_map.remove(&cancel.order_id) {
             Some(v) => v,
             None => return false,
         };
@@ -390,7 +470,8 @@ impl CallAuctionPool {
             &mut self.asks
         };
 
-        if idx < orders.len() && orders[idx].order_id == cancel.order_id && orders[idx].is_active() {
+        if idx < orders.len() && orders[idx].order_id == cancel.order_id && orders[idx].is_active()
+        {
             let removed = orders.swap_remove(idx);
             debug_assert_eq!(removed.order_id, cancel.order_id);
             if is_buy {
@@ -409,7 +490,7 @@ impl CallAuctionPool {
 
             if idx < orders.len() {
                 let moved = &orders[idx];
-                self.order_map.insert(moved.order_id, (is_buy, idx));
+                self.order_map.get_mut(&moved.order_id).unwrap().1 = idx;
             }
 
             return true;
@@ -430,7 +511,14 @@ mod tests {
         quantity: u32,
         submit_time: u64,
     ) -> OrderRequest {
-        make_order_with_price_type(order_id, side, PriceType::Limit, price, quantity, submit_time)
+        make_order_with_price_type(
+            order_id,
+            side,
+            PriceType::Limit,
+            price,
+            quantity,
+            submit_time,
+        )
     }
 
     fn make_order_with_price_type(
@@ -451,27 +539,32 @@ mod tests {
             price,
             submit_time,
             expire_time: 0,
-            _padding: [0u8; 24],
         }
     }
 
     #[test]
     fn calculate_match_price_returns_none_without_crossing_sides_or_tick() {
         let mut pool = CallAuctionPool::new(4);
-        pool.add_order(make_order(1, OrderSide::Buy, 100, 2, 1)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 100, 2, 1))
+            .unwrap();
         assert_eq!(pool.calculate_match_price_final(1), None);
 
-        pool.add_order(make_order(2, OrderSide::Sell, 100, 2, 2)).unwrap();
+        pool.add_order(make_order(2, OrderSide::Sell, 100, 2, 2))
+            .unwrap();
         assert_eq!(pool.calculate_match_price_final(0), None);
     }
 
     #[test]
     fn calculate_match_price_finds_maximum_cross_volume() {
         let mut pool = CallAuctionPool::new(8);
-        pool.add_order(make_order(1, OrderSide::Buy, 105, 3, 1)).unwrap();
-        pool.add_order(make_order(2, OrderSide::Buy, 100, 2, 2)).unwrap();
-        pool.add_order(make_order(3, OrderSide::Sell, 95, 1, 3)).unwrap();
-        pool.add_order(make_order(4, OrderSide::Sell, 100, 4, 4)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 105, 3, 1))
+            .unwrap();
+        pool.add_order(make_order(2, OrderSide::Buy, 100, 2, 2))
+            .unwrap();
+        pool.add_order(make_order(3, OrderSide::Sell, 95, 1, 3))
+            .unwrap();
+        pool.add_order(make_order(4, OrderSide::Sell, 100, 4, 4))
+            .unwrap();
 
         assert_eq!(pool.calculate_match_price_final(5), Some((100, 5)));
     }
@@ -479,10 +572,14 @@ mod tests {
     #[test]
     fn calculate_match_price_breaks_full_ties_toward_lower_price_when_balanced() {
         let mut pool = CallAuctionPool::new(8);
-        pool.add_order(make_order(1, OrderSide::Buy, 110, 5, 1)).unwrap();
-        pool.add_order(make_order(2, OrderSide::Buy, 100, 5, 2)).unwrap();
-        pool.add_order(make_order(3, OrderSide::Sell, 100, 5, 3)).unwrap();
-        pool.add_order(make_order(4, OrderSide::Sell, 110, 5, 4)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 110, 5, 1))
+            .unwrap();
+        pool.add_order(make_order(2, OrderSide::Buy, 100, 5, 2))
+            .unwrap();
+        pool.add_order(make_order(3, OrderSide::Sell, 100, 5, 3))
+            .unwrap();
+        pool.add_order(make_order(4, OrderSide::Sell, 110, 5, 4))
+            .unwrap();
 
         assert_eq!(pool.calculate_match_price_final(10), Some((100, 5)));
     }
@@ -490,9 +587,12 @@ mod tests {
     #[test]
     fn calculate_match_price_breaks_ties_toward_higher_price_when_buy_surplus_remains() {
         let mut pool = CallAuctionPool::new(8);
-        pool.add_order(make_order(1, OrderSide::Buy, 120, 5, 1)).unwrap();
-        pool.add_order(make_order(2, OrderSide::Buy, 110, 10, 2)).unwrap();
-        pool.add_order(make_order(3, OrderSide::Sell, 100, 10, 3)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 120, 5, 1))
+            .unwrap();
+        pool.add_order(make_order(2, OrderSide::Buy, 110, 10, 2))
+            .unwrap();
+        pool.add_order(make_order(3, OrderSide::Sell, 100, 10, 3))
+            .unwrap();
 
         assert_eq!(pool.calculate_match_price_final(10), Some((110, 10)));
     }
@@ -500,11 +600,16 @@ mod tests {
     #[test]
     fn execute_auction_preserves_ineligible_orders_and_unfilled_remainders() {
         let mut pool = CallAuctionPool::new(8);
-        pool.add_order(make_order(1, OrderSide::Buy, 110, 5, 1)).unwrap();
-        pool.add_order(make_order(2, OrderSide::Buy, 90, 3, 2)).unwrap();
-        pool.add_order(make_order(3, OrderSide::Sell, 100, 2, 3)).unwrap();
-        pool.add_order(make_order(4, OrderSide::Sell, 100, 4, 4)).unwrap();
-        pool.add_order(make_order(5, OrderSide::Sell, 120, 6, 5)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 110, 5, 1))
+            .unwrap();
+        pool.add_order(make_order(2, OrderSide::Buy, 90, 3, 2))
+            .unwrap();
+        pool.add_order(make_order(3, OrderSide::Sell, 100, 2, 3))
+            .unwrap();
+        pool.add_order(make_order(4, OrderSide::Sell, 100, 4, 4))
+            .unwrap();
+        pool.add_order(make_order(5, OrderSide::Sell, 120, 6, 5))
+            .unwrap();
 
         let outcome = pool.execute_auction(10, [0; 16], 7, 123);
 
@@ -521,19 +626,33 @@ mod tests {
         assert_eq!(outcome.trades[1].quantity, 3);
 
         assert_eq!(pool.bids.len(), 1);
-        assert!(pool.bids.iter().any(|order| order.order_id == 2 && order.remaining_quantity == 3));
+        assert!(
+            pool.bids
+                .iter()
+                .any(|order| order.order_id == 2 && order.remaining_quantity == 3)
+        );
         assert!(pool.bids.iter().all(|order| order.order_id != 1));
 
         assert_eq!(pool.asks.len(), 2);
-        assert!(pool.asks.iter().any(|order| order.order_id == 4 && order.remaining_quantity == 1));
-        assert!(pool.asks.iter().any(|order| order.order_id == 5 && order.remaining_quantity == 6));
+        assert!(
+            pool.asks
+                .iter()
+                .any(|order| order.order_id == 4 && order.remaining_quantity == 1)
+        );
+        assert!(
+            pool.asks
+                .iter()
+                .any(|order| order.order_id == 5 && order.remaining_quantity == 6)
+        );
     }
 
     #[test]
     fn cancel_order_removes_order_from_either_side() {
         let mut pool = CallAuctionPool::new(4);
-        pool.add_order(make_order(1, OrderSide::Buy, 100, 2, 1)).unwrap();
-        pool.add_order(make_order(2, OrderSide::Sell, 101, 2, 2)).unwrap();
+        pool.add_order(make_order(1, OrderSide::Buy, 100, 2, 1))
+            .unwrap();
+        pool.add_order(make_order(2, OrderSide::Sell, 101, 2, 2))
+            .unwrap();
 
         assert!(pool.cancel_order(&CancelOrder {
             product_id: 7,
@@ -555,15 +674,16 @@ mod tests {
     fn rejects_market_orders_from_entering_call_auction_pool() {
         let mut pool = CallAuctionPool::new(4);
 
-        let err = pool.add_order(make_order_with_price_type(
-            1,
-            OrderSide::Buy,
-            PriceType::Market,
-            0,
-            5,
-            1,
-        ))
-        .unwrap_err();
+        let err = pool
+            .add_order(make_order_with_price_type(
+                1,
+                OrderSide::Buy,
+                PriceType::Market,
+                0,
+                5,
+                1,
+            ))
+            .unwrap_err();
 
         assert_eq!(err.order.order_id, 1);
         assert_eq!(err.order.price_type, PriceType::Market);
